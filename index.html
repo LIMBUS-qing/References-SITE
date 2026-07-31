@@ -263,6 +263,16 @@
   .pdf-frame-wrap { flex: 1; min-height: 200px; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--surface-2); position: relative; }
   .pdf-frame-wrap iframe { width: 100%; height: 100%; border: 0; display: block; min-height: 320px; }
   .pdf-fallback { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--ink-soft); text-align: center; padding: 20px; }
+  .pdf-reader { position: absolute; inset: 0; display: none; flex-direction: column; background: var(--surface-2); }
+  .pdf-reader.show { display: flex; }
+  .pdf-reader .rd-toolbar { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--surface); flex-wrap: wrap; }
+  .pdf-reader .rd-toolbar .btn { padding: 6px 12px; min-height: 36px; font-size: 13px; }
+  .pdf-reader .rd-toolbar button:disabled { opacity: .35; pointer-events: none; }
+  .pdf-reader .rd-count { font-size: 13px; color: var(--ink-soft); font-weight: 700; min-width: 72px; text-align: center; }
+  .pdf-reader .rd-canvas-wrap { flex: 1; overflow: auto; display: flex; flex-direction: column; align-items: center; padding: 14px; -webkit-overflow-scrolling: touch; }
+  .pdf-reader .rd-canvas-wrap canvas { display: block; background: #fff; box-shadow: var(--shadow); }
+  .pdf-reader .rd-state { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; padding: 20px; color: var(--ink-soft); font-size: 14px; text-align: center; }
+  .pdf-reader .rd-state.show { display: flex; }
 
   .footer-bar { max-width: 1180px; margin: 0 auto; padding: 0 22px 30px; color: var(--ink-soft); font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 
@@ -340,6 +350,19 @@
             <span data-i18n="no_inline">无法在此内嵌预览（部分移动浏览器不支持）。</span>
             <button class="btn primary" id="exFallbackOpen" data-i18n="open_new_tab">在新标签页打开</button>
           </div>
+          <div class="pdf-reader" id="exPdfReader">
+            <div class="rd-toolbar">
+              <button class="btn" id="rdPrev" data-i18n="pg_prev">‹ 上一页</button>
+              <span class="rd-count" id="rdCount">- / -</span>
+              <button class="btn" id="rdNext" data-i18n="pg_next">下一页 ›</button>
+              <button class="btn ghost" id="rdZoomOut">−</button>
+              <button class="btn ghost" id="rdZoomIn">＋</button>
+              <button class="btn ghost" id="rdFit" data-i18n="rd_fit">适应宽度</button>
+            </div>
+            <div class="rd-canvas-wrap" id="rdWrap"><canvas id="rdCanvas"></canvas></div>
+            <div class="rd-state" id="rdLoading" data-i18n="reader_loading">加载中…</div>
+            <div class="rd-state" id="rdError" data-i18n="reader_error">PDF 加载失败，请点右上角 ↗ 在新标签页打开。</div>
+          </div>
         </div>
       </div>
     </div>
@@ -348,6 +371,20 @@
   <div class="toast" id="toast"></div>
 
 <script src="cards.js" onerror="window.__REFS=null"></script>
+<script>
+  // Load pdf.js for the mobile PDF reader (canvas rendering).
+  // Dynamic import: on file:// (local edit mode) the import is blocked by the
+  // browser and fails silently -> the page falls back to the iframe preview.
+  window.__pdfjs = null;
+  window.__pdfjsReady = Promise.resolve(null);
+  try {
+    window.__pdfjsReady = import("./pdfjs/pdf.min.js").then(function (m) {
+      window.__pdfjs = m;
+      m.GlobalWorkerOptions.workerSrc = "./pdfjs/pdf.worker.min.js";
+      return m;
+    }).catch(function () { window.__pdfjs = null; return null; });
+  } catch (e) { /* dynamic import not supported */ }
+</script>
 <script>
 "use strict";
 (function () {
@@ -370,6 +407,10 @@
       title_ph: "文献标题...", author_ph: "作者...", year_ph: "年份...",
       source_ph: "期刊/会议/出版社...", doi_ph: "https://...",
       no_inline: "无法在此内嵌预览（部分移动浏览器不支持）。",
+      reader_loading: "加载中…",
+      reader_error: "PDF 加载失败，请点右上角 ↗ 在新标签页打开。",
+      pg_prev: "‹ 上一页", pg_next: "下一页 ›",
+      rd_fit: "适应宽度",
       no_file: "未绑定文件，请重新拖入此 PDF",
       exported: "已导出 JSON",
       imported: "已导入 JSON",
@@ -395,6 +436,10 @@
       title_ph: "Title...", author_ph: "Author...", year_ph: "Year...",
       source_ph: "Journal / Conference / Publisher...", doi_ph: "https://...",
       no_inline: "Inline preview unavailable on some mobile browsers.",
+      reader_loading: "Loading…",
+      reader_error: "Failed to load PDF — open it in a new tab (↗) instead.",
+      pg_prev: "‹ Prev", pg_next: "Next ›",
+      rd_fit: "Fit",
       no_file: "No file bound — re-drop this PDF to bind it",
       exported: "JSON exported",
       imported: "JSON imported",
@@ -728,17 +773,17 @@
 
     // PDF
     if (expandedObjUrl) { URL.revokeObjectURL(expandedObjUrl); expandedObjUrl = null; }
+    destroyPdfReader();
     const url = getPdfUrl(c);
     if (url) {
       // In readonly mode url is a plain relative path (no blob to revoke); track blob urls only in local mode.
       if (!readOnly) expandedObjUrl = url;
-      exFrame.src = url;
-      exFrame.style.display = "block";
-      exFallback.style.display = "none";
       exOpenNew.onclick = () => window.open(url, "_blank");
       exFallbackOpen.onclick = () => window.open(url, "_blank");
-      exFrame.onload = () => {};
+      if (mobilePdf) openReaderOrIframe(url); // mobile: pdf.js canvas reader, falls back to iframe
+      else showIframePdf(url);
     } else {
+      destroyPdfReader();
       exFrame.src = "about:blank";
       exFrame.style.display = "none";
       exFallback.style.display = "flex";
@@ -754,6 +799,7 @@
   }
 
   function closeExpanded() {
+    destroyPdfReader();
     // sync field values back (in case focus didn't blur) — only in edit mode
     if (expandedId && !readOnly) {
       const c = cards.find(x => x.id === expandedId);
@@ -782,6 +828,125 @@
   document.addEventListener("keydown", e => {
     if (e.key === "Escape" && expand.classList.contains("show")) closeExpanded();
   });
+
+  // ---------------- Mobile PDF reader (pdf.js canvas rendering) ----------------
+  const exReader = document.getElementById("exPdfReader");
+  const rdPrev = document.getElementById("rdPrev");
+  const rdNext = document.getElementById("rdNext");
+  const rdCount = document.getElementById("rdCount");
+  const rdWrap = document.getElementById("rdWrap");
+  const rdCanvas = document.getElementById("rdCanvas");
+  const rdLoading = document.getElementById("rdLoading");
+  const rdError = document.getElementById("rdError");
+  const rdZoomOut = document.getElementById("rdZoomOut");
+  const rdZoomIn = document.getElementById("rdZoomIn");
+  const rdFit = document.getElementById("rdFit");
+
+  // Mobile = coarse pointer (touch) or phone/tablet UA; desktop keeps the native iframe.
+  const mobilePdf = (window.matchMedia && window.matchMedia("(pointer: coarse)").matches)
+    || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+
+  let rdDoc = null;        // PDFDocumentProxy
+  let rdPageNum = 0, rdPageCount = 0, rdZoom = 1;
+  let rdRenderTask = null, rdToken = 0;
+
+  function rdSetState(which) { // "none" | "loading" | "error"
+    rdLoading.classList.toggle("show", which === "loading");
+    rdError.classList.toggle("show", which === "error");
+  }
+
+  async function rdRenderPage() {
+    if (!rdDoc) return;
+    const token = ++rdToken;
+    const page = await rdDoc.getPage(rdPageNum);
+    if (token !== rdToken) return;
+    const dpr = window.devicePixelRatio || 1;
+    const wrapW = rdWrap.clientWidth - 28; // minus 14px padding each side
+    const vp1 = page.getViewport({ scale: 1 });
+    const fit = Math.max(0.1, (wrapW > 0 ? wrapW : 300) / vp1.width);
+    const scale = fit * rdZoom;
+    const vp = page.getViewport({ scale: scale * dpr });
+    rdCanvas.style.width = Math.floor(vp1.width * scale) + "px";
+    rdCanvas.style.height = Math.floor(vp1.height * scale) + "px";
+    rdCanvas.width = Math.floor(vp.width);
+    rdCanvas.height = Math.floor(vp.height);
+    if (rdRenderTask) { try { rdRenderTask.cancel(); } catch (e) {} }
+    rdRenderTask = page.render({ canvasContext: rdCanvas.getContext("2d"), viewport: vp });
+    try {
+      await rdRenderTask.promise;
+    } catch (err) {
+      if (err && (err.name === "RenderingCancelledException" || token !== rdToken)) return;
+      throw err;
+    }
+    if (token !== rdToken) return;
+    rdCount.textContent = rdPageNum + " / " + rdPageCount;
+    rdPrev.disabled = rdPageNum <= 1;
+    rdNext.disabled = rdPageNum >= rdPageCount;
+  }
+
+  function rdOnResize() {
+    if (rdDoc && exReader.classList.contains("show")) rdRenderPage();
+  }
+
+  async function openReader(url, lib) {
+    destroyPdfReader();
+    exReader.classList.add("show");
+    exFrame.style.display = "none";
+    exFallback.style.display = "none";
+    rdSetState("loading");
+    try {
+      const task = lib.getDocument({ url: url, isEvalSupported: false });
+      rdDoc = await task.promise;
+      rdPageNum = 1;
+      rdPageCount = rdDoc.numPages;
+      rdZoom = 1;
+      rdSetState("none");
+      window.addEventListener("resize", rdOnResize);
+      await rdRenderPage();
+      return true;
+    } catch (err) {
+      console.error("[pdf reader] failed to open:", err);
+      destroyPdfReader();
+      return false;
+    }
+  }
+
+  async function openReaderOrIframe(url) {
+    let lib = window.__pdfjs;
+    if (!lib && window.__pdfjsReady) lib = await window.__pdfjsReady;
+    if (lib) {
+      if (await openReader(url, lib)) return;
+    }
+    showIframePdf(url);
+  }
+
+  function showIframePdf(url) {
+    destroyPdfReader();
+    exFrame.src = url;
+    exFrame.style.display = "block";
+    exFallback.style.display = "none";
+  }
+
+  function destroyPdfReader() {
+    rdToken++;
+    if (rdRenderTask) { try { rdRenderTask.cancel(); } catch (e) {} rdRenderTask = null; }
+    if (rdDoc) { try { rdDoc.destroy(); } catch (e) {} rdDoc = null; }
+    rdPageNum = 0; rdPageCount = 0;
+    const ctx = rdCanvas.getContext("2d");
+    ctx.clearRect(0, 0, rdCanvas.width, rdCanvas.height);
+    rdCanvas.removeAttribute("width"); rdCanvas.removeAttribute("height");
+    rdCanvas.style.width = ""; rdCanvas.style.height = "";
+    rdCount.textContent = "- / -";
+    rdSetState("none");
+    exReader.classList.remove("show");
+    window.removeEventListener("resize", rdOnResize);
+  }
+
+  rdPrev.addEventListener("click", () => { if (rdPageNum > 1) { rdPageNum--; rdRenderPage(); } });
+  rdNext.addEventListener("click", () => { if (rdPageNum < rdPageCount) { rdPageNum++; rdRenderPage(); } });
+  rdZoomOut.addEventListener("click", () => { rdZoom = Math.max(0.5, rdZoom / 1.25); rdRenderPage(); });
+  rdZoomIn.addEventListener("click", () => { rdZoom = Math.min(5, rdZoom * 1.25); rdRenderPage(); });
+  rdFit.addEventListener("click", () => { rdZoom = 1; rdRenderPage(); });
 
   // ---------------- Global drop (add files) ----------------
   let dragDepth = 0;
