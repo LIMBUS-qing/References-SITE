@@ -235,19 +235,35 @@
     left: 50%; top: 50%;
     width: min(1040px, 94vw);
     height: min(86vh, 880px);
-    transform: translate(-50%, -50%) scale(.86);
+    transform: translate(-50%, -50%);
     background: var(--surface);
     border-radius: 20px;
     box-shadow: var(--shadow-lg);
     overflow: hidden;
     display: flex; flex-direction: column;
     opacity: 0;
-    transition: transform .32s cubic-bezier(.2,.9,.25,1), opacity .25s ease;
+    transition: opacity .1s ease;   /* 叠化用;透明度由吹气球动画 JS 控制 */
   }
-  #expand.show .sheet { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+  #expand.show .sheet { opacity: 1; }
   @media (max-width: 640px) {
     #expand .sheet { width: 100vw; height: 100vh; border-radius: 0; }
   }
+  /* 吹气球克隆层:卡片克隆在此吹大/缩回,覆盖在面板上方 */
+  #exCloneLayer {
+    position: absolute; inset: 0;
+    z-index: 2;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  #exCloneLayer .balloon-clone {
+    position: absolute; left: 0; top: 0;
+    margin: 0;
+    transform-origin: 0 0;
+    will-change: transform, border-radius;
+    transition: none;              /* 覆盖 .card 的 transition,动画由 JS 内联控制 */
+  }
+  #exCloneLayer .balloon-clone > * { transition: opacity .08s ease; }
+  #exCloneLayer .balloon-clone.fade-content > * { opacity: 0; }
   .sheet-head {
     display: flex; align-items: center; gap: 10px;
     padding: 12px 16px; border-bottom: 1px solid var(--line);
@@ -320,7 +336,7 @@
 
   <div class="footer-bar">
     <span data-i18n="footer_hint">提示：刷新后字段与排序会保留；PDF 文件需重新拖入才会重新绑定「阅读原文」。</span>
-    <span data-i18n="footer_deploy">可推送到 GitHub Pages 等托管获取永久公网链接。</span>
+    <span>Created by HUANRAN QING</span>
   </div>
 
   <!-- Drop overlay for adding files -->
@@ -329,6 +345,7 @@
   <!-- Expand sheet -->
   <div id="expand" role="dialog" aria-modal="true">
     <div class="backdrop" id="expandBackdrop"></div>
+    <div id="exCloneLayer"></div>
     <div class="sheet">
       <div class="sheet-head">
         <span class="tag" id="exTag">J</span>
@@ -416,7 +433,6 @@
       imported: "已导入 JSON",
       count_none: "共 0 条",
       footer_hint: "提示：刷新后字段与排序会保留；PDF 文件需重新拖入才会重新绑定「阅读原文」。",
-      footer_deploy: "可推送到 GitHub Pages 等托管获取永久公网链接。",
       tags: { J: "期刊", C: "会议", M: "专著", D: "学位论文" }
     },
     en: {
@@ -445,7 +461,6 @@
       imported: "JSON imported",
       count_none: "0 entries",
       footer_hint: "Tip: fields & order persist on refresh; the PDF file must be re-dropped to re-bind reading.",
-      footer_deploy: "Push to GitHub Pages etc. for a permanent public URL.",
       tags: { J: "Journal", C: "Conference", M: "Book", D: "Thesis" }
     }
   };
@@ -662,7 +677,7 @@
       if (moved || Date.now() - downT > 600) return; // was a drag-select
       const t2 = e.target;
       if (t2.closest(".del-btn")) { deleteCard(c.id); return; }
-      if (t2.closest(".open-btn")) { openExpanded(c.id); return; }
+      if (t2.closest(".open-btn")) { openExpanded(c.id, el); return; }
       if (t2.closest(".mv")) {
         const dir = t2.closest(".mv").classList.contains("up") ? -1 : 1;
         moveCard(c.id, dir); return;
@@ -674,7 +689,7 @@
       if (t2.closest(".edit")) return; // let contenteditable handle
       if (t2.closest(".grab")) return;
       // otherwise: expand
-      openExpanded(c.id);
+      openExpanded(c.id, el);
     });
 
     // inline editing
@@ -740,8 +755,106 @@
     save(); render();
   }
 
+  // ---------------- Balloon expand/close animation ----------------
+  // 卡片「吹气球」展开:把卡片的克隆按卡片原位铺好(与真卡片像素重合),
+  // 再用 transform(纯 GPU)吹大到面板 rect;克隆内文字在放大初期淡出
+  // (避免非等比缩放拉变形),面板真实内容在克隆壳接近面板大小时叠化进来。
+  // 关闭 = 反向:面板内容淡出,克隆从面板大小缩回卡片原位。
+  const exCloneLayer = document.getElementById("exCloneLayer");
+  const exSheet = document.querySelector("#expand .sheet");
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const BALLOON = { dur: 190, ease: "cubic-bezier(.22,1,.36,1)", fadeAt: .65, contentOut: .35 };
+
+  let balloonSeq = 0, balloonTimers = [];
+  function balloonAbort() {
+    balloonSeq++;
+    balloonTimers.forEach(clearTimeout);
+    balloonTimers = [];
+    exCloneLayer.innerHTML = "";
+  }
+
+  // 把卡片克隆按 rect 摆放:先铺成卡片大小,再按 (sx,sy) 缩放。
+  // shadowStart 为起始 box-shadow 内联值,空串 = 用 .card 的默认阴影。
+  function balloonPlaceClone(cardEl, rect, sx, sy, radiusVal, shadowStart) {
+    exCloneLayer.innerHTML = "";
+    const c = cardEl.cloneNode(true);
+    c.classList.add("balloon-clone");
+    c.style.width = rect.width + "px";
+    c.style.height = rect.height + "px";
+    c.style.transformOrigin = "0 0";
+    c.style.transform = "translate(" + rect.left + "px," + rect.top + "px) scale(" + sx + "," + sy + ")";
+    c.style.borderRadius = radiusVal + "px";
+    if (shadowStart) c.style.boxShadow = shadowStart;
+    c.removeAttribute("draggable");
+    c.querySelectorAll("[contenteditable]").forEach(n => n.removeAttribute("contenteditable"));
+    exCloneLayer.appendChild(c);
+    return c;
+  }
+
+  // 打开:卡片 rect -> 面板 rect(吹气球)
+  function balloonOpen(cardEl) {
+    balloonAbort();
+    const seq = balloonSeq;
+    const from = cardEl.getBoundingClientRect();
+    const to = exSheet.getBoundingClientRect();
+    if (!from.width || !to.width) { exSheet.style.opacity = "1"; return; }
+    exSheet.style.opacity = "0";                 // 面板先隐形,叠化时再出现
+    const sx = to.width / from.width, sy = to.height / from.height;
+    const sheetR = parseFloat(getComputedStyle(exSheet).borderRadius) || 0;
+    const cardR = parseFloat(getComputedStyle(cardEl).borderRadius) || 16;
+    const rEnd = sheetR / Math.max(sx, sy);      // 乘上 scale 后渲染值 = 面板圆角
+    const c = balloonPlaceClone(cardEl, from, 1, 1, cardR, "");
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      c.style.transition = "transform " + BALLOON.dur + "ms " + BALLOON.ease +
+        ", border-radius " + BALLOON.dur + "ms " + BALLOON.ease +
+        ", box-shadow 120ms ease";
+      c.style.transform = "translate(" + to.left + "px," + to.top + "px) scale(" + sx + "," + sy + ")";
+      c.style.borderRadius = rEnd + "px";
+      c.style.boxShadow = "none";                // 阴影随吹大渐隐
+    }));
+    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; c.classList.add("fade-content"); }, BALLOON.contentOut * BALLOON.dur));
+    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; exSheet.style.opacity = "1"; }, BALLOON.fadeAt * BALLOON.dur));
+    balloonTimers.push(setTimeout(() => {
+      if (balloonSeq !== seq) return;
+      exCloneLayer.innerHTML = "";
+      balloonTimers = [];
+    }, BALLOON.dur + 80));
+  }
+
+  // 关闭:面板 rect -> 卡片 rect(放气缩回);done 在完全隐藏后调用
+  function balloonClose(cardEl, done) {
+    balloonAbort();
+    const seq = balloonSeq;
+    const from = exSheet.getBoundingClientRect();
+    const to = cardEl.getBoundingClientRect();
+    if (!from.width || !to.width) { exSheet.style.opacity = ""; done(); return; }
+    const sx = from.width / to.width, sy = from.height / to.height;
+    const sheetR = parseFloat(getComputedStyle(exSheet).borderRadius) || 0;
+    const cardR = parseFloat(getComputedStyle(cardEl).borderRadius) || 16;
+    const rEnd = sheetR / Math.max(sx, sy);
+    const c = balloonPlaceClone(cardEl, to, sx, sy, rEnd, "none");
+    c.classList.add("fade-content");             // 缩小过程中内容隐藏,结尾才淡入
+    exSheet.style.opacity = "0";                 // 面板内容淡出
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      c.style.transition = "transform " + BALLOON.dur + "ms " + BALLOON.ease +
+        ", border-radius " + BALLOON.dur + "ms " + BALLOON.ease +
+        ", box-shadow 120ms ease";
+      c.style.transform = "translate(" + to.left + "px," + to.top + "px) scale(1,1)";
+      c.style.borderRadius = cardR + "px";
+      c.style.boxShadow = "";                    // 还原 .card 默认阴影
+    }));
+    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; c.classList.remove("fade-content"); }, BALLOON.dur * (1 - BALLOON.contentOut)));
+    balloonTimers.push(setTimeout(() => {
+      if (balloonSeq !== seq) return;
+      exCloneLayer.innerHTML = "";
+      balloonTimers = [];
+      done();
+    }, BALLOON.dur + 80));
+  }
+
   // ---------------- Expand ----------------
-  function openExpanded(id) {
+  function openExpanded(id, cardEl) {
     const c = cards.find(x => x.id === id);
     if (!c) return;
     expandedId = id;
@@ -796,13 +909,23 @@
 
     expand.classList.add("show");
     document.body.style.overflow = "hidden";
+    // 复位上次关闭时被置为透明的遮罩,让本次打开的淡入正常生效
+    exBackdrop.style.transition = "";
+    exBackdrop.style.opacity = "";
+    // 卡片「吹气球」吹成面板;reduced-motion 或无卡片节点时直接显示
+    if (cardEl && !reduceMotion) balloonOpen(cardEl);
+    else exSheet.style.opacity = "1";
   }
 
   function closeExpanded() {
-    destroyPdfReader();
+    balloonAbort();
+    // 关闭时遮罩(含背景虚化)立即恢复正常,不随动画淡出
+    exBackdrop.style.transition = "none";
+    exBackdrop.style.opacity = "0";
+    const closeId = expandedId;
     // sync field values back (in case focus didn't blur) — only in edit mode
-    if (expandedId && !readOnly) {
-      const c = cards.find(x => x.id === expandedId);
+    if (closeId && !readOnly) {
+      const c = cards.find(x => x.id === closeId);
       if (c) {
         c.title = exTitle.textContent.trim();
         c.author = exAuthor.textContent.trim();
@@ -813,14 +936,22 @@
       }
     }
     expandedId = null;
-    expand.classList.remove("show");
-    document.body.style.overflow = "";
-    if (expandedObjUrl) {
-      // revoke after transition
-      const url = expandedObjUrl; expandedObjUrl = null;
-      setTimeout(() => { exFrame.src = "about:blank"; URL.revokeObjectURL(url); }, 350);
-    }
-    render();
+    render();   // render() 会重建卡片 DOM,动画缩回目标需重新按 data-id 找
+    // 面板放气缩回卡片原位;完成后再做真正的收尾(destroyPdfReader 等),
+    // 避免 PDF canvas 在可见面板里瞬间消失
+    const newCard = closeId ? grid.querySelector('.card[data-id="' + CSS.escape(closeId) + '"]') : null;
+    const finish = () => {
+      expand.classList.remove("show");
+      document.body.style.overflow = "";
+      destroyPdfReader();
+      if (expandedObjUrl) {
+        // revoke after transition
+        const url = expandedObjUrl; expandedObjUrl = null;
+        setTimeout(() => { exFrame.src = "about:blank"; URL.revokeObjectURL(url); }, 350);
+      }
+    };
+    if (newCard && !reduceMotion) balloonClose(newCard, finish);
+    else finish();
   }
 
   exClose.addEventListener("click", closeExpanded);
