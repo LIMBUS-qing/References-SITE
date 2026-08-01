@@ -262,7 +262,7 @@
     will-change: transform, border-radius;
     transition: none;              /* 覆盖 .card 的 transition,动画由 JS 内联控制 */
   }
-  #exCloneLayer .balloon-clone > * { transition: opacity .08s ease; }
+  #exCloneLayer .balloon-clone > * { transition: opacity .06s ease; }
   #exCloneLayer .balloon-clone.fade-content > * { opacity: 0; }
   .sheet-head {
     display: flex; align-items: center; gap: 10px;
@@ -766,6 +766,15 @@
 
   const BALLOON = { dur: 190, ease: "cubic-bezier(.22,1,.36,1)", fadeAt: .65, contentOut: .35 };
 
+  // 卡片与面板纵横比差异过大时(手机横卡↔竖屏 ≈ 3.7 倍),非等比放大会把
+  // 文字拉变形:强错配 -> 内容在放大开始前就淡出(两段式),弱错配(桌面)
+  // 维持现状(内容随壳一起长大)。delay 只用于打开:等内容完全淡出再吹壳。
+  function balloonTiming(from, to) {
+    const a = from.width / from.height || 1, b = to.width / to.height || 1;
+    const strong = Math.max(a, b) / Math.min(a, b) > 1.5;
+    return { contentOut: strong ? 0.02 : BALLOON.contentOut, delay: strong ? 70 : 0 };
+  }
+
   let balloonSeq = 0, balloonTimers = [];
   function balloonAbort() {
     balloonSeq++;
@@ -800,12 +809,14 @@
     const to = exSheet.getBoundingClientRect();
     if (!from.width || !to.width) { exSheet.style.opacity = "1"; return; }
     exSheet.style.opacity = "0";                 // 面板先隐形,叠化时再出现
+    const T = balloonTiming(from, to);           // 强错配:内容先淡出(未放大),再吹壳
     const sx = to.width / from.width, sy = to.height / from.height;
     const sheetR = parseFloat(getComputedStyle(exSheet).borderRadius) || 0;
     const cardR = parseFloat(getComputedStyle(cardEl).borderRadius) || 16;
     const rEnd = sheetR / Math.max(sx, sy);      // 乘上 scale 后渲染值 = 面板圆角
     const c = balloonPlaceClone(cardEl, from, 1, 1, cardR, "");
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    const startTransform = () => requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (balloonSeq !== seq) return;
       c.style.transition = "transform " + BALLOON.dur + "ms " + BALLOON.ease +
         ", border-radius " + BALLOON.dur + "ms " + BALLOON.ease +
         ", box-shadow 120ms ease";
@@ -813,13 +824,15 @@
       c.style.borderRadius = rEnd + "px";
       c.style.boxShadow = "none";                // 阴影随吹大渐隐
     }));
-    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; c.classList.add("fade-content"); }, BALLOON.contentOut * BALLOON.dur));
-    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; exSheet.style.opacity = "1"; }, BALLOON.fadeAt * BALLOON.dur));
+    if (T.delay) balloonTimers.push(setTimeout(startTransform, T.delay));   // 等内容淡出完再吹
+    else startTransform();
+    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; c.classList.add("fade-content"); }, T.contentOut * BALLOON.dur));
+    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; exSheet.style.opacity = "1"; }, T.delay + BALLOON.fadeAt * BALLOON.dur));
     balloonTimers.push(setTimeout(() => {
       if (balloonSeq !== seq) return;
       exCloneLayer.innerHTML = "";
       balloonTimers = [];
-    }, BALLOON.dur + 80));
+    }, T.delay + BALLOON.dur + 80));
   }
 
   // 关闭:面板 rect -> 卡片 rect(放气缩回);done 在完全隐藏后调用
@@ -829,6 +842,7 @@
     const from = exSheet.getBoundingClientRect();
     const to = cardEl.getBoundingClientRect();
     if (!from.width || !to.width) { exSheet.style.opacity = ""; done(); return; }
+    const T = balloonTiming(from, to);           // 强错配:内容到最后才淡入(缩放已近 1,不变形)
     const sx = from.width / to.width, sy = from.height / to.height;
     const sheetR = parseFloat(getComputedStyle(exSheet).borderRadius) || 0;
     const cardR = parseFloat(getComputedStyle(cardEl).borderRadius) || 16;
@@ -844,7 +858,7 @@
       c.style.borderRadius = cardR + "px";
       c.style.boxShadow = "";                    // 还原 .card 默认阴影
     }));
-    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; c.classList.remove("fade-content"); }, BALLOON.dur * (1 - BALLOON.contentOut)));
+    balloonTimers.push(setTimeout(() => { if (balloonSeq !== seq) return; c.classList.remove("fade-content"); }, BALLOON.dur * (1 - T.contentOut)));
     balloonTimers.push(setTimeout(() => {
       if (balloonSeq !== seq) return;
       exCloneLayer.innerHTML = "";
